@@ -1,0 +1,42 @@
+# Fork-only: a PR that changes backend/ or frontend/ must update
+# docs/fork/STATUS.md and name a REQ-NNN or an issue (#N) in its body,
+# so the state of the work lives in the repo and not only in a chat.
+# Upstream sync branches (sync/*) are exempt. See docs/fork/PIPELINE.md.
+name: Fork process check
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, edited, synchronize, reopened]
+permissions:
+  contents: read
+jobs:
+  process:
+    runs-on: ubuntu-latest
+    if: ${{ !startsWith(github.head_ref, 'sync/') }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Check
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          git fetch -q origin "$BASE_SHA"
+          changed="$(git diff --name-only "$BASE_SHA"...HEAD)"
+          if ! printf '%s\n' "$changed" | grep -qE '^(backend|frontend)/'; then
+            echo "No backend/ or frontend/ changes: nothing to check."
+            exit 0
+          fi
+          fail=0
+          if ! printf '%s\n' "$changed" | grep -qx 'docs/fork/STATUS.md'; then
+            echo "::error::Code changed but docs/fork/STATUS.md was not updated."
+            fail=1
+          fi
+          if ! printf '%s' "$PR_BODY" | grep -qE 'REQ-[0-9]{3}|#[0-9]+'; then
+            echo "::error::PR body names no requirement (REQ-NNN) or issue (#N)."
+            fail=1
+          fi
+          exit "$fail"
