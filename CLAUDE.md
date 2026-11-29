@@ -5,11 +5,11 @@ checklist: `docs/fork/CONTRIBUTING.md` (read it before changing code). PR write-
 Start every reply to a task with `**Effort: <low|medium|high> recommended** (why)`, per CONTRIBUTING.md.
 
 ## Pipeline (read first)
-Every session starts by reading `docs/fork/STATUS.md` and the REQ or issue it works on. Changes follow
-`docs/fork/PIPELINE.md`: REQ in `docs/fork/requirements/` approved by the owner → planner → tester
-(failing tests) → backend-dev / frontend-dev → reviewer → docs-writer → PR. The main session
-orchestrates and delegates to the agents in `.claude/agents/`; it doesn't write code itself.
-Every session ends with STATUS updated, even when it stops halfway.
+Every session starts by reading `docs/fork/STATUS.md` and the REQ it works on, and ends with STATUS updated,
+even when it stops halfway. Flow in `docs/fork/PIPELINE.md`: shape the request → REQ approved by the owner →
+Superpowers (plan, TDD with subagents, verification) → `reviewer` agent → PR.
+**When the owner asks for a change, don't build yet:** propose the best prompt for it, ready to paste, and ask
+questions until the acceptance criteria are testable (PIPELINE.md step 1). Small fixes skip this.
 
 ## Stack and commands
 - Backend `backend/`: Python ≥3.11, FastAPI, SQLAlchemy 2 (async), Alembic, Celery + Redis, uv. Prod DB PostgreSQL.
@@ -57,7 +57,7 @@ Every session ends with STATUS updated, even when it stops halfway.
 ## Don't touch
 - Upstream auth, password rules, rate limits; upstream migrations; version numbers (`pyproject.toml`, `package.json`).
 - Existing translations (never replace with English). `src/locales/*.json` and `baseline.json` stay identical to upstream's.
-- `CLAUDE.md`, `.claude/agents/`, `docs/fork/` and `.github/workflows/fork-*.yml` are fork-only: keep them in every
+- `CLAUDE.md`, `.claude/agents/reviewer.md`, `docs/fork/` and `.github/workflows/fork-*.yml` are fork-only: keep them in every
   sync (upstream `.gitignore` lists `CLAUDE.md` and `.claude`, so new files there need `git add -f`).
 - Don't run `ruff format` on the whole tree, only on fork files.
 - Sync report: `scripts/fork/sync-report.sh` (upstream changes in fork-touched files, migrations, deploy files). Refactor plan: `docs/fork/REFACTOR-PLAN.md`.

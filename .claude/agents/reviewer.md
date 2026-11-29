@@ -18,4 +18,4 @@ running tests).
 
 Report findings ranked by severity, each with file:line, the problem and a concrete failure case.
 Say "no findings" only if there are none. Write the summary in the REQ's "Review" section only if the
-orchestrator asks; otherwise return it.
+session asks; otherwise return it.
