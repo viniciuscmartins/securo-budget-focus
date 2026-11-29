@@ -21,7 +21,7 @@ Rules from `CLAUDE.md` and `AGENTS.md` that apply (workspace scope, access-token
 `app_today()`, fork code in `app/fork/` and `src/fork/`, no fork migrations, i18n in `src/fork/locales/`).
 
 ## Plan
-Filled by the `planner` agent after approval.
+Filled after approval (Superpowers `writing-plans`).
 1. …
 
 Files: …
