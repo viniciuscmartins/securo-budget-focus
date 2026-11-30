@@ -3,7 +3,8 @@ import { fireEvent, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { TransactionDialog } from '@/components/transaction-dialog'
-import { assets, categories, categoryGroups, currencies, groups, mortgagePayments, payees, rules, transactions } from '@/lib/api'
+import { CollectionFilterContext, type CollectionFilterValue } from '@/contexts/collection-filter-context'
+import { accounts, assets, categories, categoryGroups, currencies, groups, mortgagePayments, payees, rules, transactions } from '@/lib/api'
 import { renderWithProviders, t } from '@/test/utils'
 import type { Account, RecurringTransaction, Rule, Transaction } from '@/types'
 
@@ -869,30 +870,108 @@ function syncedTransaction(overrides: Partial<Transaction> = {}): Transaction {
 
 function renderSyncedDialog(
   transaction: Transaction,
-  accounts: Account[] = accountFixtures,
-  onSave = vi.fn(),
+  { accounts = accountFixtures, collectionFilter = null }: {
+    accounts?: Account[]
+    collectionFilter?: CollectionFilterValue | null
+  } = {},
 ) {
   vi.spyOn(currencies, 'list').mockResolvedValue([])
   vi.spyOn(payees, 'list').mockResolvedValue([])
   vi.spyOn(groups, 'list').mockResolvedValue([])
+  const onSave = vi.fn()
   return {
     onSave,
     ...renderWithProviders(
-      <TransactionDialog
-        open
-        onClose={vi.fn()}
-        transaction={transaction}
-        categories={[]}
-        categoryGroups={[]}
-        accounts={accounts}
-        onSave={onSave}
-        loading={false}
-        error={null}
-        isSynced
-      />,
+      <CollectionFilterContext.Provider value={collectionFilter}>
+        <TransactionDialog
+          open
+          onClose={vi.fn()}
+          transaction={transaction}
+          categories={[]}
+          categoryGroups={[]}
+          accounts={accounts}
+          onSave={onSave}
+          loading={false}
+          error={null}
+          isSynced
+        />
+      </CollectionFilterContext.Provider>,
     ),
   }
 }
+
+describe('TransactionDialog synced origin', () => {
+  it('shows all matching collections above the description independently of the active filter', () => {
+    const personal = {
+      id: 'personal', user_id: 'synthetic-user', name: 'Personal',
+      icon: 'folder', color: '#6e4bd1', position: 0,
+      account_ids: ['acc-a'], account_count: 1, wallet_ids: [], wallet_count: 0,
+    }
+    const cash = { ...personal, id: 'cash', name: 'Cash', position: 1 }
+    const other = { ...personal, id: 'other', name: 'Other collection', position: 2, account_ids: ['acc-z'] }
+    renderSyncedDialog(syncedTransaction(), {
+      collectionFilter: {
+        collections: [personal, cash, other],
+        activeCollectionId: personal.id,
+        activeCollection: personal,
+        setActiveCollectionId: vi.fn(),
+        activeAccountIds: personal.account_ids,
+        activeWalletIds: [],
+      },
+    })
+
+    const description = screen.getByRole('textbox', { name: t('transactions.description') })
+    const collectionLabel = screen.getByText(t('collections.title'))
+    const collectionList = within(collectionLabel.nextElementSibling as HTMLElement)
+    expect(description.compareDocumentPosition(collectionLabel)).toBe(Node.DOCUMENT_POSITION_PRECEDING)
+    expect(collectionList.getByText('Personal')).toBeVisible()
+    expect(collectionList.getByText('Cash')).toBeVisible()
+    expect(screen.queryByText('Other collection')).not.toBeInTheDocument()
+  })
+
+  it('shows the account before the description without sending an account change', async () => {
+    const getAccount = vi.spyOn(accounts, 'get')
+    const { onSave, user } = renderSyncedDialog(
+      syncedTransaction(),
+      { accounts: [{ ...accountFixtures[1], display_name: 'Household', institution_name: 'Alpha Bank', institution_logo_url: '/alpha-bank.png' }] },
+    )
+
+    const description = screen.getByRole('textbox', { name: t('transactions.description') })
+    const accountName = screen.getByText('Household')
+    expect(accountName).toBeVisible()
+    expect(description.compareDocumentPosition(accountName)).toBe(Node.DOCUMENT_POSITION_PRECEDING)
+    expect(screen.getByAltText('')).toHaveAttribute('src', '/alpha-bank.png')
+    expect(screen.getByText('Alpha Bank')).toBeVisible()
+    expect(getAccount).not.toHaveBeenCalled()
+    expect(screen.queryByRole('combobox', { name: t('transactions.account') })).not.toBeInTheDocument()
+
+    await user.click(screen.getByRole('button', { name: t('common.save') }))
+
+    expect(onSave).toHaveBeenCalledOnce()
+    expect(onSave.mock.calls[0][0]).not.toHaveProperty('account_id')
+  })
+
+  it('retrieves an account absent from the active list and shows its mask when there is no display name', async () => {
+    const getAccount = vi.spyOn(accounts, 'get').mockResolvedValue({
+      ...accountFixtures[1],
+      masked_number: '5678',
+    })
+
+    renderSyncedDialog(syncedTransaction(), { accounts: [accountFixtures[0]] })
+
+    expect(await screen.findByText('Alpha Card •••• 5678')).toBeVisible()
+    expect(getAccount).toHaveBeenCalledWith('acc-a')
+    expect(screen.queryByText(t('transactions.card'))).not.toBeInTheDocument()
+  })
+
+  it('shows a missing-account state if the linked account cannot be retrieved', async () => {
+    vi.spyOn(accounts, 'get').mockRejectedValue(new Error('Account not found'))
+
+    renderSyncedDialog(syncedTransaction(), { accounts: [] })
+
+    expect(await screen.findByText(t('accounts.notFound'))).toBeVisible()
+  })
+})
 
 describe('TransactionDialog reporting date override', () => {
   it('submits reporting attribution without mutating the bank date', async () => {
@@ -928,7 +1007,7 @@ describe('TransactionDialog reporting date override', () => {
   })
 
   it('hides reporting attribution until the synced account is resolved', () => {
-    renderSyncedDialog(syncedTransaction(), [])
+    renderSyncedDialog(syncedTransaction(), { accounts: [] })
 
     expect(
       screen.queryByLabelText(t('transactions.reportingDatePlaceholder')),
@@ -1511,4 +1590,171 @@ describe('TransactionDialog duplicate draft conversion (#481)', () => {
       fx_rate_used: 0.208,
     })
   })
+})
+
+it('renders loan breakdown and localized loan_kind badge for an unsecured student loan and saves allocation', async () => {
+  vi.spyOn(currencies, 'list').mockResolvedValue([])
+  vi.spyOn(payees, 'list').mockResolvedValue([])
+  vi.spyOn(groups, 'list').mockResolvedValue([])
+  const listAssets = vi.spyOn(assets, 'list').mockResolvedValue([])
+  vi.spyOn(mortgagePayments, 'get').mockResolvedValue({
+    payment_transaction_id: 'tx-1160-leg',
+    payment_amount: 250,
+    currency: 'USD',
+    payment_account_name: 'Zeta Bank',
+    allocations: [],
+    principal_total: 0,
+    interest_total: 0,
+    principal_percentage: 0,
+    interest_percentage: 0,
+  })
+  const replaceAllocations = vi.spyOn(mortgagePayments, 'replace').mockResolvedValue({
+    payment_transaction_id: 'tx-1160-leg',
+    payment_amount: 250,
+    currency: 'USD',
+    payment_account_name: 'Zeta Bank',
+    allocations: [],
+    principal_total: 200,
+    interest_total: 50,
+    principal_percentage: 80,
+    interest_percentage: 20,
+  })
+  const studentLoan = {
+    id: 'loan-student',
+    name: 'College Debt',
+    type: 'loan',
+    currency: 'USD',
+    secured_asset_id: null,
+    loan_kind: 'student',
+  } as Account
+
+  const { user } = renderWithProviders(
+    <TransactionDialog
+      open
+      onClose={vi.fn()}
+      transaction={transferLegFixture('pair-1160', { source: 'sync', transfer_pair_id: null })}
+      categories={[]}
+      categoryGroups={[]}
+      accounts={[...accountFixtures, studentLoan]}
+      onSave={vi.fn()}
+      loading={false}
+      error={null}
+    />,
+  )
+
+  await user.click(await screen.findByRole('button', { name: t('transactions.mortgageAllocation') }))
+
+  const breakdownSection = screen
+    .getByRole('button', { name: t('transactions.mortgageAllocation') })
+    .closest('section')!
+  expect(within(breakdownSection).getByText('College Debt')).toBeInTheDocument()
+  expect(within(breakdownSection).getByText(t('accounts.loanKinds.student'))).toBeInTheDocument()
+  expect(listAssets).not.toHaveBeenCalled()
+
+  await user.type(within(breakdownSection).getByLabelText(t('transactions.mortgagePrincipal')), '200')
+  await user.type(within(breakdownSection).getByLabelText(t('transactions.mortgageInterest')), '50')
+  await user.click(within(breakdownSection).getByRole('button', { name: t('transactions.saveMortgageAllocation') }))
+
+  expect(replaceAllocations).toHaveBeenCalledWith('tx-1160-leg', [
+    { loan_account_id: 'loan-student', principal_amount: 200, interest_amount: 50 },
+  ])
+})
+
+it('hides loan breakdown and skips mortgagePayments.get when loans use a different currency', () => {
+  vi.spyOn(currencies, 'list').mockResolvedValue([])
+  vi.spyOn(payees, 'list').mockResolvedValue([])
+  vi.spyOn(groups, 'list').mockResolvedValue([])
+  const getAllocations = vi.spyOn(mortgagePayments, 'get').mockResolvedValue({
+    payment_transaction_id: 'tx-1160-leg',
+    payment_amount: 250,
+    currency: 'USD',
+    payment_account_name: 'Zeta Bank',
+    allocations: [],
+    principal_total: 0,
+    interest_total: 0,
+    principal_percentage: 0,
+    interest_percentage: 0,
+  })
+  const eurStudentLoan = {
+    id: 'loan-student-eur',
+    name: 'Euro Student Loan',
+    type: 'loan',
+    currency: 'EUR',
+    secured_asset_id: null,
+    loan_kind: 'student',
+  } as Account
+
+  renderWithProviders(
+    <TransactionDialog
+      open
+      onClose={vi.fn()}
+      transaction={transferLegFixture('pair-1160', { source: 'sync', transfer_pair_id: null })}
+      categories={[]}
+      categoryGroups={[]}
+      accounts={[...accountFixtures, eurStudentLoan]}
+      onSave={vi.fn()}
+      loading={false}
+      error={null}
+    />,
+  )
+
+  expect(screen.queryByRole('button', { name: t('transactions.mortgageAllocation') })).not.toBeInTheDocument()
+  expect(getAllocations).not.toHaveBeenCalled()
+})
+
+it('shows propertyName for a secured loan and loan_kind badge for an unsecured loan together', async () => {
+  vi.spyOn(currencies, 'list').mockResolvedValue([])
+  vi.spyOn(payees, 'list').mockResolvedValue([])
+  vi.spyOn(groups, 'list').mockResolvedValue([])
+  vi.spyOn(assets, 'list').mockResolvedValue([{ id: 'property-1', name: 'Main House' } as never])
+  vi.spyOn(mortgagePayments, 'get').mockResolvedValue({
+    payment_transaction_id: 'tx-1160-leg',
+    payment_amount: 250,
+    currency: 'USD',
+    payment_account_name: 'Zeta Bank',
+    allocations: [],
+    principal_total: 0,
+    interest_total: 0,
+    principal_percentage: 0,
+    interest_percentage: 0,
+  })
+  const securedLoan = {
+    id: 'loan-1',
+    name: 'Mortgage',
+    type: 'loan',
+    currency: 'USD',
+    secured_asset_id: 'property-1',
+    loan_kind: 'mortgage',
+  } as Account
+  const personalLoan = {
+    id: 'loan-2',
+    name: 'Personal Credit',
+    type: 'loan',
+    currency: 'USD',
+    secured_asset_id: null,
+    loan_kind: 'personal',
+  } as Account
+
+  const { user } = renderWithProviders(
+    <TransactionDialog
+      open
+      onClose={vi.fn()}
+      transaction={transferLegFixture('pair-1160', { source: 'sync', transfer_pair_id: null })}
+      categories={[]}
+      categoryGroups={[]}
+      accounts={[...accountFixtures, securedLoan, personalLoan]}
+      onSave={vi.fn()}
+      loading={false}
+      error={null}
+    />,
+  )
+
+  await user.click(await screen.findByRole('button', { name: t('transactions.mortgageAllocation') }))
+
+  const breakdownSection = screen
+    .getByRole('button', { name: t('transactions.mortgageAllocation') })
+    .closest('section')!
+  expect(await within(breakdownSection).findByText(/Main House/)).toBeInTheDocument()
+  expect(within(breakdownSection).getByText(t('accounts.loanKinds.personal'))).toBeInTheDocument()
+  expect(within(breakdownSection).queryByText(t('accounts.loanKinds.mortgage'))).not.toBeInTheDocument()
 })

@@ -15,6 +15,7 @@ from sqlalchemy import (
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import contains_eager
 
+from app.core import row_security
 from app.core.app_clock import app_today
 from app.models.account import Account
 from app.models.account_card import AccountCard
@@ -30,6 +31,7 @@ from app.schemas.account import (
     LoanBalanceUpdate,
 )
 from app.services._query_filters import (
+    account_totals_aggregate_first,
     amount_in_account_currency,
     counts_as_pnl,
     counts_in_current_balance,
@@ -224,6 +226,9 @@ def _balance_subqueries(today: _Date, account_ids: list[uuid.UUID]):
     number for the same account: the detail endpoint used to serialize with no
     balance at all, which made available_credit fall back to the full limit.
     """
+    if row_security.enabled():
+        return _balance_subqueries_aggregate_first(today, account_ids)
+
     # Subquery: compute current_balance per account from transactions in one pass.
     # A foreign row counts only once amount_primary was stamped, so the manual
     # account's current balance does not disagree with its history (#1263).
@@ -300,11 +305,15 @@ def _balance_subqueries(today: _Date, account_ids: list[uuid.UUID]):
         .subquery()
     )
 
-    # Subquery: the open bill of each card on a shared credit line (earliest
-    # due_date on or after today; one row per account via rn = 1). Every card
-    # on one consolidated line repeats the contract-wide balance, so the
-    # sidebar shows the card's own bill instead (issue #684).
-    open_bill_sq = (
+    return balance_sq, prev_balance_sq, future_charges_sq, _open_bill_subquery(today, account_ids)
+
+
+def _open_bill_subquery(today: _Date, account_ids: list[uuid.UUID]):
+    # The open bill of each card on a shared credit line (earliest due_date on
+    # or after today; one row per account via rn = 1). Every card on one
+    # consolidated line repeats the contract-wide balance, so the sidebar
+    # shows the card's own bill instead (issue #684).
+    return (
         select(
             CreditCardBill.account_id,
             CreditCardBill.total_amount,
@@ -325,7 +334,36 @@ def _balance_subqueries(today: _Date, account_ids: list[uuid.UUID]):
         .subquery()
     )
 
-    return balance_sq, prev_balance_sq, future_charges_sq, open_bill_sq
+
+def _balance_subqueries_aggregate_first(today: _Date, account_ids: list[uuid.UUID]):
+    """`_balance_subqueries` with row security on: the same four totals, with
+    the transactions summed per account before they meet `accounts`
+    (`account_totals_aggregate_first`, issue #2055)."""
+    prev_month_end = today.replace(day=1) - timedelta(days=1)
+    balance_sq = account_totals_aggregate_first(
+        account_ids,
+        is_not_future(today),
+        label="current_balance",
+        # `counts_in_current_balance`, read on the grouped rows.
+        account_filter=lambda rows, account: or_(
+            rows.c.status == "posted", account.type == "credit_card"
+        ),
+    ).subquery()
+    prev_balance_sq = account_totals_aggregate_first(
+        account_ids,
+        Transaction.date <= prev_month_end,
+        Transaction.status == "posted",
+        label="previous_balance",
+    ).subquery()
+    future_charges_sq = account_totals_aggregate_first(
+        account_ids,
+        Transaction.type == "debit",
+        Transaction.date > today,
+        label="future_charges",
+        signed=False,
+        account_filter=lambda _rows, account: account.type == "credit_card",
+    ).subquery()
+    return balance_sq, prev_balance_sq, future_charges_sq, _open_bill_subquery(today, account_ids)
 
 
 def _accounts_with_balances_query(
@@ -1652,16 +1690,24 @@ async def get_period_opening_balance(
 async def _account_balance_at(
     session: AsyncSession, account_id: uuid.UUID, cutoff: _Date,
     account_currency: str = "",
+    *,
+    include_pending: bool = False,
 ) -> float:
     """Get balance for a single account at a specific date.
-    Excludes ignored transactions from the balance calculation."""
+    Excludes ignored transactions from the balance calculation.
+
+    ``include_pending`` keeps authorized rows in the sum. A credit card's
+    current balance counts them (``counts_in_current_balance``), so its
+    history must too, or its last point disagrees with the accounts list.
+    """
+    status_filter = [] if include_pending else [Transaction.status == "posted"]
     result = await session.execute(
         select(func.coalesce(func.sum(signed_amount_expr(account_currency)), 0))
         .outerjoin(Category, Transaction.category_id == Category.id)
         .where(
             Transaction.account_id == account_id,
             Transaction.date <= min(cutoff, app_today()),
-            Transaction.status == "posted",
+            *status_filter,
             Transaction.is_ignored == False,
             or_(
                 Transaction.category_id.is_(None),
@@ -1676,14 +1722,25 @@ async def _account_daily_balance_series(
     session: AsyncSession, account_id: uuid.UUID,
     date_from: _Date, date_to: _Date,
     account_currency: str = "",
+    *,
+    include_pending: bool = False,
 ) -> list[dict]:
     """Build daily balance series for [date_from, date_to] inclusive.
-    Excludes ignored transactions from balance calculations."""
+    Excludes ignored transactions from balance calculations.
+
+    ``include_pending`` is for credit cards, whose current balance keeps
+    authorized purchases: the series then ends on the same number the
+    accounts list reports.
+    """
     # Get balance at end of day before range start
-    start_balance = await _account_balance_at(session, account_id, date_from - timedelta(days=1), account_currency)
+    start_balance = await _account_balance_at(
+        session, account_id, date_from - timedelta(days=1), account_currency,
+        include_pending=include_pending,
+    )
 
     # Get daily deltas within range: group by actual date
     # Exclude ignored transactions from daily deltas
+    status_filter = [] if include_pending else [Transaction.status == "posted"]
     result = await session.execute(
         select(
             Transaction.date,
@@ -1695,7 +1752,7 @@ async def _account_daily_balance_series(
             Transaction.date >= date_from,
             Transaction.date <= date_to,
             Transaction.date <= app_today(),
-            Transaction.status == "posted",
+            *status_filter,
             Transaction.is_ignored == False,
             or_(
                 Transaction.category_id.is_(None),
@@ -1734,7 +1791,14 @@ async def get_account_balance_history(
 
     sign = -1.0 if (account.type in LIABILITY_ACCOUNT_TYPES and account.connection_id) else 1.0
 
-    series = await _account_daily_balance_series(session, account_id, date_from, date_to, account.currency)
+    series = await _account_daily_balance_series(
+        session, account_id, date_from, date_to, account.currency,
+        # A manual card's current balance counts authorized purchases, so the
+        # last point of its history has to match the accounts list. A
+        # connected card's list balance is the provider snapshot, which never
+        # saw our recurring placeholders, so its history stays posted-only.
+        include_pending=account.type == "credit_card" and not account.connection_id,
+    )
 
     if sign != 1.0:
         for point in series:
