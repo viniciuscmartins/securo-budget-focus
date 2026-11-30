@@ -5,6 +5,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 
 from app.core.app_clock import use_timezone
 from app.core.config import get_settings
+from app.core.row_security import workspace_makers
 from app.worker import celery_app
 
 logger = logging.getLogger(__name__)
@@ -16,8 +17,12 @@ async def _refresh() -> int:
     engine = create_async_engine(get_settings().database_url)
     session_maker = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
     try:
-        async with session_maker() as session, use_timezone(session, fresh=True):
-            return await refresh_all(session)
+        # Row security: each workspace is read through its own bound sessions.
+        total = 0
+        for maker in await workspace_makers(session_maker):
+            async with maker() as session, use_timezone(session, fresh=True):
+                total += await refresh_all(session)
+        return total
     finally:
         await engine.dispose()
 
