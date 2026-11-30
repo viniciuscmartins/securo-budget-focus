@@ -16,8 +16,12 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from app.core.config import get_settings
 from app.core.feature_flags import feature_flag
 from app.core.redis import close_redis
+from app.core.row_security import maker_for_row, workspace_makers
 from app.models.plugin_connection import PluginConnection, PluginConnectionRoutine
 from app.plugins import connections, runner
+from app.services import quota_service
+from app.services.connection_service import WorkspaceSuspendedError
+from app.services.workspace_status_service import is_suspended
 from app.worker import celery_app
 
 logger = logging.getLogger(__name__)
@@ -47,8 +51,16 @@ async def sync_due(session: AsyncSession) -> int:
             connection = await session.get(PluginConnection, connection_id, populate_existing=True)
             if connection is None or not connections.due(connection):
                 continue
+            if await is_suspended(session, connection.workspace_id):
+                continue
             await connections.sync(session, connection)
             ran += 1
+        except quota_service.SyncPausedError:
+            # Above the account's connection number past the operator's date (ADR 0055).
+            logger.info("Plugin connection %s skipped: sync paused by the account's limit", connection_id)
+        except WorkspaceSuspendedError:
+            # Suspended while the plugin ran: nothing was written, nothing to log.
+            await session.rollback()
         except Exception:
             logger.exception("Plugin connection %s failed to sync", connection_id)
             await session.rollback()
@@ -70,6 +82,8 @@ async def run_due_routines(session: AsyncSession) -> int:
             connection = await session.get(PluginConnection, connection_id, populate_existing=True)
             if routine is None or connection is None or not connections.routine_due(routine, connection):
                 continue
+            if await is_suspended(session, connection.workspace_id):
+                continue
             if await connections.run_routine(session, connection, routine, scheduled=True) == "ran":
                 ran += 1
         except Exception:
@@ -81,8 +95,11 @@ async def run_due_routines(session: AsyncSession) -> int:
 async def _sync_due() -> int:
     engine, session_maker = _session_maker()
     try:
-        async with session_maker() as session:
-            return await sync_due(session) + await run_due_routines(session)
+        ran = 0
+        for maker in await workspace_makers(session_maker):
+            async with maker() as session:
+                ran += await sync_due(session) + await run_due_routines(session)
+        return ran
     finally:
         await engine.dispose()
         # Each task runs in its own event loop: don't leave a client bound to this one.
@@ -92,10 +109,21 @@ async def _sync_due() -> int:
 async def _sync_one(connection_id: str) -> None:
     engine, session_maker = _session_maker()
     try:
-        async with session_maker() as session:
+        maker = await maker_for_row(session_maker, "plugin_connections", uuid.UUID(connection_id))
+        async with maker() as session:
             connection = await session.get(PluginConnection, uuid.UUID(connection_id))
-            if connection is not None and connection.status != "needs_auth":
-                await connections.sync(session, connection)
+            if (
+                connection is not None
+                and connection.status != "needs_auth"
+                and not await is_suspended(session, connection.workspace_id)
+            ):
+                try:
+                    await connections.sync(session, connection)
+                except quota_service.SyncPausedError:
+                    logger.info("Plugin connection %s skipped: sync paused by the account's limit", connection_id)
+                except WorkspaceSuspendedError:
+                    # Suspended while the plugin ran: nothing was written.
+                    await session.rollback()
     finally:
         await engine.dispose()
         await close_redis()
@@ -124,13 +152,19 @@ async def _run_routines_of(
     engine, session_maker = _session_maker()
     busy: list[str] = []
     try:
-        async with session_maker() as session:
+        maker = await maker_for_row(session_maker, "plugin_connections", uuid.UUID(connection_id))
+        async with maker() as session:
             connection = await session.get(PluginConnection, uuid.UUID(connection_id))
-            if connection is None:
+            if connection is None or await is_suspended(session, connection.workspace_id):
                 return []
             for routine in await connections.list_routines(session, [connection.id]):
                 if only is not None and routine.routine not in only:
                     continue
+                # Checked again for every routine: a suspension that lands
+                # while an earlier one runs stops the rest of the round, so
+                # nothing more is written into the workspace (ADR 0052).
+                if await is_suspended(session, connection.workspace_id):
+                    return []
                 # Forced: the values just changed and this run is what proves
                 # them, so a routine not yet due runs anyway.
                 if not force and not connections.routine_due(routine, connection):

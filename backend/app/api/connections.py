@@ -32,7 +32,7 @@ from app.schemas.bank_connection import (
     ReauthUrlResponse,
     ReconnectTokenResponse,
 )
-from app.services import connection_service
+from app.services import connection_service, quota_service
 from app.services.transfer_detection_service import detect_transfer_pairs, unlink_transfer_pair
 
 router = APIRouter(prefix="/api/connections", tags=["connections"])
@@ -147,6 +147,9 @@ async def oauth_callback(
                 reconnect_connection_id=data.reconnect_connection_id,
             )
         return connection
+    except HTTPException:
+        # A refusal already shaped for the client, such as the quota (ADR 0049).
+        raise
     except ProviderUserActionRequired as e:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -197,9 +200,14 @@ async def get_reauth_url(
 async def sync_connection(
     connection_id: uuid.UUID,
     request: Request,
+    retry_trade_import: bool = False,
     ctx: WorkspaceContext = Depends(current_writable_workspace),
     session: AsyncSession = Depends(get_async_session),
 ):
+    if retry_trade_import:
+        # Retrying spends provider requests on trade histories, which the
+        # owner turned on; an editor can sync but not ask for that.
+        ctx.require_owner()
     plugin_connection = await _plugin_connection(session, connection_id, ctx.workspace.id)
     if plugin_connection is not None:
         return await _sync_through_plugin(session, plugin_connection, connection_id)
@@ -215,6 +223,9 @@ async def sync_connection(
                 ctx.workspace.id,
                 ctx.user_id,
                 trigger_provider_refresh=True,
+                # Asked for from the Performance tab: fetch trade histories
+                # that did not add up last time, even if no position moved.
+                retry_trade_import=retry_trade_import,
             )
         result = BankConnectionRead.model_validate(connection)
         return {
@@ -224,8 +235,12 @@ async def sync_connection(
         }
     except ValueError as e:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
+    except quota_service.SyncPausedError as e:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=e.detail())
     except connection_service.ConnectionDisconnectedError as e:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
+    except connection_service.WorkspaceSuspendedError as e:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(e))
     except ProviderUserActionRequired as e:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -367,7 +382,12 @@ async def _sync_through_plugin(session: AsyncSession, plugin_connection, connect
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Plugins are turned off on this server."
         )
-    plugin_connection = await plugin_connections.sync(session, plugin_connection)
+    try:
+        plugin_connection = await plugin_connections.sync(session, plugin_connection)
+    except quota_service.SyncPausedError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=exc.detail())
+    except connection_service.WorkspaceSuspendedError as e:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(e))
     if plugin_connection.status == "needs_auth":
         raise HTTPException(status_code=status.HTTP_410_GONE, detail=plugin_connection.last_error or "Sign in again.")
     if plugin_connection.status == "error":
