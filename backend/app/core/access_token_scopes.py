@@ -38,7 +38,7 @@ _ROUTE_RESOURCES: dict[str, tuple[str, ...]] = {
     "goals": ("/api/goals",),
     # Fork: making a recurring item from a transaction, and its amount mode.
     "recurring": ("/api/recurring-transactions", "/api/recurring-links"),
-    "assets": ("/api/assets", "/api/asset-groups"),
+    "assets": ("/api/assets", "/api/asset-groups", "/api/price-history"),
     # Fork: the dashboard's month outlook card.
     "reports": ("/api/reports", "/api/dashboard", "/api/month-outlook"),
     "invoices": ("/api/invoices", "/api/invoice-schedules"),

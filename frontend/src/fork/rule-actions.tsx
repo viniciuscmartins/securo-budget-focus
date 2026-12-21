@@ -70,7 +70,7 @@ export function useForkRuleActions(open: boolean, accounts: AccountLike[]) {
       return (
         <select
           className={className}
-          value={action.value}
+          value={String(action.value)}
           onChange={(e) => update(i, 'value', e.target.value)}
           aria-label={t('rules.transferToAccount')}
           aria-describedby={`action-${i}-transfer-hint`}
@@ -88,7 +88,7 @@ export function useForkRuleActions(open: boolean, accounts: AccountLike[]) {
     return (
       <select
         className={className}
-        value={action.value}
+        value={String(action.value)}
         onChange={(e) => update(i, 'value', e.target.value)}
         aria-label={t('recurringLink.linkToRecurring')}
         required
