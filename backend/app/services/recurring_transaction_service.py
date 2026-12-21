@@ -4,13 +4,14 @@ from datetime import date, timedelta
 from decimal import Decimal
 from typing import Optional
 
-from sqlalchemy import and_, or_, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.core.app_clock import app_today, get_workspace_timezone, today_in
 from app.core.currency import check_transaction_currency
+from app.core.money import as_stored_amount
 from app.models.account import Account
 from app.models.bank_connection import BankConnection
 from app.models.category import Category
@@ -18,11 +19,15 @@ from app.models.recurring_transaction import RecurringTransaction
 from app.models.transaction import Transaction
 from app.models.user import User
 from app.schemas.recurring_transaction import (
+    ALREADY_ENDED,
+    END_BEFORE_START,
     RecurringMonthSummary,
     RecurringTransactionCreate,
     RecurringTransactionUpdate,
+    ends_before_start,
 )
 from app.services import category_line_service, category_service, recurring_match_service
+from app.services._query_filters import category_counts_as_pnl, line_cents, pnl_direction
 from app.services.business_days import (
     next_banking_day,
     nth_business_day,
@@ -35,8 +40,16 @@ from app.services.fx_rate_service import (
     resolve_primary_stamp,
     stamp_primary_amount,
 )
-from app.services.rule_service import apply_rules_to_transaction
+from app.services.rule_service import apply_rules_to_transaction, share_rows_by_rule
 from app.services.workspace_status_service import hold_active, in_active_workspace
+
+
+class RecurringDateRangeError(ValueError):
+    """An edit would leave the bill ending before it starts.
+
+    Checked against the stored dates, since an edit may send only one of
+    them; the router turns it into a 422 like the schema's own check.
+    """
 
 
 class RecurringConflictError(Exception):
@@ -143,19 +156,39 @@ async def _find_duplicate_recurring(
     description: str,
     frequency: str,
     start_date: date,
+    *,
+    exclude_id: Optional[uuid.UUID] = None,
 ) -> Optional[uuid.UUID]:
-    """The id of the bill the uq_recurring_tx constraint would collide with."""
-    return (
-        await session.execute(
-            select(RecurringTransaction.id).where(
-                RecurringTransaction.workspace_id == workspace_id,
-                RecurringTransaction.user_id == user_id,
-                RecurringTransaction.description == description,
-                RecurringTransaction.frequency == frequency,
-                RecurringTransaction.start_date == start_date,
-            )
-        )
-    ).scalar_one_or_none()
+    """The id of a bill this one repeats: the uq_recurring_tx columns, with the
+    description compared without case or the spaces around it, so "Netflix "
+    and "NETFLIX" next to "Netflix" are the same bill. `exclude_id` leaves out
+    the bill being edited, in the query, so it never hides another match."""
+    wanted = _same_name_key(description)
+    # uq_recurring_tx compares the raw description, so it lets "Netflix" and
+    # "NETFLIX" through together. Two creates of the same bill wait for each
+    # other here until the first commits, and the second then reads its row.
+    # PostgreSQL only; SQLite, which the tests use, serialises writers itself.
+    if session.bind is not None and session.bind.dialect.name == "postgresql":
+        key = f"recurring-name:{workspace_id}:{user_id}:{frequency}:{start_date}:{wanted}"
+        await session.execute(select(func.pg_advisory_xact_lock(func.hashtext(key))))
+    query = select(RecurringTransaction.id, RecurringTransaction.description).where(
+        RecurringTransaction.workspace_id == workspace_id,
+        RecurringTransaction.user_id == user_id,
+        RecurringTransaction.frequency == frequency,
+        RecurringTransaction.start_date == start_date,
+    )
+    if exclude_id is not None:
+        query = query.where(RecurringTransaction.id != exclude_id)
+    candidates = await session.execute(query)
+    return next(
+        (row.id for row in candidates if _same_name_key(row.description) == wanted),
+        None,
+    )
+
+
+def _same_name_key(description: str) -> str:
+    # In Python, not SQL: SQLite's lower() leaves accented letters alone.
+    return description.strip().casefold()
 
 
 async def create_recurring_transaction(
@@ -333,6 +366,13 @@ async def update_recurring_transaction(
     ):
         if required in update_data and update_data[required] is None:
             raise ValueError(f"{required} is required")
+    # Only an edit of the dates is checked: a bill an older version saved
+    # ending before its start can still be paused, renamed or repriced.
+    if ("start_date" in update_data or "end_date" in update_data) and ends_before_start(
+        update_data.get("start_date", recurring.start_date),
+        update_data["end_date"] if "end_date" in update_data else recurring.end_date,
+    ):
+        raise RecurringDateRangeError(END_BEFORE_START)
 
     # A recurring transaction must always have an account — reject an explicit
     # null, and verify ownership of any new account_id.
@@ -348,6 +388,8 @@ async def update_recurring_transaction(
         for key in _SCHEDULE_FIELDS
     )
     previous_next_occurrence = recurring.next_occurrence
+    end_changed = "end_date" in update_data and update_data["end_date"] != recurring.end_date
+    switching_on = update_data.get("is_active") is True and not recurring.is_active
 
     _validate_rules(
         update_data.get("frequency", recurring.frequency),
@@ -358,6 +400,31 @@ async def update_recurring_transaction(
         key in update_data and update_data[key] != getattr(recurring, key)
         for key in ("amount", "currency")
     )
+
+    # An edit that renames or moves the bill onto another one, in other case
+    # or spacing, is the same duplicate a create refuses. Only a changed key is
+    # checked, so a pair an older version saved can still take other edits.
+    # The value that will be stored: a field sent empty is checked as empty,
+    # only one left out (or null) keeps the bill's own.
+    def _stored(field: str):
+        value = update_data.get(field)
+        return getattr(recurring, field) if value is None else value
+
+    new_description = _stored("description")
+    new_key = (
+        _same_name_key(new_description),
+        _stored("frequency"),
+        _stored("start_date"),
+    )
+    if new_key != (
+        _same_name_key(recurring.description), recurring.frequency, recurring.start_date
+    ) and await _find_duplicate_recurring(
+        session, workspace_id, recurring.user_id,
+        new_description,
+        new_key[1], new_key[2],
+        exclude_id=recurring.id,
+    ) is not None:
+        raise RecurringConflictError(DUPLICATE_RECURRING_MESSAGE)
 
     if unsplitting:
         await category_line_service.replace_template_lines(session, recurring, lines_payload)
@@ -391,8 +458,11 @@ async def update_recurring_transaction(
         # falls back to the native amount instead of the stale conversion.
         recurring.amount_primary = None
         recurring.fx_rate_used = None
+        # Stored rates only: the prefetch above already asked the provider,
+        # and a fetch here commits the edit before a refusal below can undo it.
         await stamp_primary_amount(
             session, recurring.user_id, recurring, date_field="start_date",
+            allow_fetch=False,
         )
 
     if schedule_changed:
@@ -410,9 +480,16 @@ async def update_recurring_transaction(
         recurring.next_occurrence = new_next
 
     if recurring.end_date and recurring.next_occurrence > recurring.end_date:
-        # The same rule generation applies, so an earlier end date stops the
-        # bill now instead of when the generator next reaches it.
-        recurring.is_active = False
+        if switching_on:
+            # Switched on, it would sit active with nothing left to generate.
+            await session.rollback()
+            raise RecurringDateRangeError(ALREADY_ENDED)
+        if end_changed or schedule_changed:
+            # The same rule generation applies, so an earlier end date stops
+            # the bill now instead of when the generator next reaches it. Only
+            # an edit of the end or the calendar does: a rename of a bill an
+            # older version saved ending early must not switch it off.
+            recurring.is_active = False
 
     if (recurring.amount, recurring.currency) != (old_amount, old_currency):
         # Converted again as on creation, so it follows the edit and one past
@@ -467,7 +544,7 @@ def _advance_date(
 ) -> date:
     """Advance a date by the given frequency.
 
-    For monthly, quarterly, semiannual, and yearly recurrences, ``intended_day`` is the day
+    For the month-based recurrences (monthly up to every 3 years), ``intended_day`` is the day
     the user actually wants (e.g. 31). We cap it to the target month's length
     so short months clamp, but subsequent occurrences recover to the intended
     day when it exists again. Falls back to ``current.day`` when not provided.
@@ -476,6 +553,8 @@ def _advance_date(
         return current + timedelta(weeks=1)
     if frequency == "biweekly":
         return current + timedelta(weeks=2)
+    if frequency == "fourweekly":
+        return current + timedelta(weeks=4)
 
     target_day = intended_day if intended_day else current.day
     if frequency == "monthly":
@@ -488,6 +567,10 @@ def _advance_date(
         year = current.year + 1
         day = min(target_day, calendar.monthrange(year, current.month)[1])
         return date(year, current.month, day)
+    if frequency == "biennial":
+        return _advance_months(current, 24, target_day)
+    if frequency == "triennial":
+        return _advance_months(current, 36, target_day)
 
     # Preserve the existing monthly fallback for unknown legacy values.
     return _advance_months(current, 1, target_day)
@@ -500,14 +583,16 @@ _SCHEDULE_FIELDS = (
     "business_day", "count_saturdays", "holiday_calendar",
 )
 
-_MONTH_BASED_FREQUENCIES = ("monthly", "quarterly", "semiannual", "yearly")
+_MONTH_BASED_FREQUENCIES = (
+    "monthly", "quarterly", "semiannual", "yearly", "biennial", "triennial",
+)
 
 
 def _validate_rules(frequency: str, business_day: Optional[int]) -> None:
     """A business-day rule names a day of a month, so it needs months."""
     if business_day is not None and frequency not in _MONTH_BASED_FREQUENCIES:
         raise ValueError(
-            "business_day requires a monthly, quarterly, semiannual or yearly frequency"
+            "business_day requires a monthly, quarterly, semiannual, yearly, biennial or triennial frequency"
         )
 
 
@@ -936,15 +1021,15 @@ async def get_month_summary(
             parts = [(line.category, abs(line.amount)) for line in rec.category_lines]
         else:
             parts = [(rec.category, template)]
-        counted = sum(
-            (amount for category, amount in parts
-             if not (category and (category.is_ignored or category.treat_as_transfer))),
-            Decimal("0"),
-        )
+        # The total each part counts in; None for one out of both.
+        directions = [
+            pnl_direction(rec.type, category) if category_counts_as_pnl(category) else None
+            for category, _ in parts
+        ]
         if any(category and category.treat_as_transfer
                and not category.is_ignored for category, _ in parts):
             transfer_count += len(occurrences)
-        if not counted or not template:
+        if not any(directions) or not template:
             continue
 
         currency = (rec.currency or "").upper()
@@ -952,7 +1037,7 @@ async def get_month_summary(
             primary = template
         else:
             if currency not in rates:
-                # The unrounded rate: the total is rounded once, at the end.
+                # The unrounded rate: each occurrence's total is rounded below.
                 rates[currency] = (await convert_or_none(
                     session, Decimal("1"), currency, primary_currency.upper(),
                     month_start,
@@ -961,12 +1046,19 @@ async def get_month_summary(
             if rate is None:
                 unconverted_count += len(occurrences)
                 continue
-            primary = template * rate
-        total = (primary * counted / template * len(occurrences)).quantize(Decimal("0.01"))
-        if rec.type == "credit":
-            income += total
-        else:
-            expenses += total
+            primary = as_stored_amount(template * rate)
+        # Each part in the cents the totals read for it once posted: every
+        # occurrence is a row of its own, stamped in cents before its lines
+        # are read.
+        cents = line_cents(primary, [amount for _, amount in parts])
+        for direction, part in zip(directions, cents):
+            part *= len(occurrences)
+            if direction == "income":
+                income += part
+            elif direction == "expense":
+                # A credit filed in a spending category is money back and
+                # takes off expenses (#1177).
+                expenses += -part if rec.type == "credit" else part
 
     return RecurringMonthSummary(
         month=month_start,
@@ -1083,6 +1175,7 @@ async def _generate_pending(
         own_categories = {(row.id, row.workspace_id) for row in rows}
 
     count = 0
+    generated: list[Transaction] = []
     # Whether each workspace was still active when its first bill came up.
     # The selection above may be older than a suspension of a workspace whose
     # bills come later in the loop, so each one is read again, and held until
@@ -1185,6 +1278,7 @@ async def _generate_pending(
                 # template's category is already set, so category rules
                 # leave it alone.
                 await apply_rules_to_transaction(session, user_id, transaction)
+                generated.append(transaction)
                 if transaction.status == "pending":
                     # The matcher skips ignored placeholders, so an ignored
                     # one would leave its bank charge to land beside it.
@@ -1203,6 +1297,8 @@ async def _generate_pending(
             if recurring.end_date and recurring.next_occurrence > recurring.end_date:
                 recurring.is_active = False
 
+    # Shared once all are written, so each rule owner hears of them in one batch.
+    await share_rows_by_rule(session, generated)
     await session.commit()
     return count
 

@@ -81,7 +81,7 @@ function actionSummary(actions: RuleAction[], categories: Category[], payeesList
     const forked = fork?.(a, arrow, t)
     if (forked) return forked
     if (a.op === 'set_category') {
-      const cat = findCategoryReference(categories, a.value)
+      const cat = findCategoryReference(categories, String(a.value))
       return cat ? `${arrow} ${cat.name}` : `${arrow} ${t('transactions.category')}`
     }
     if (a.op === 'set_payee') {
@@ -93,6 +93,7 @@ function actionSummary(actions: RuleAction[], categories: Category[], payeesList
     }
     if (a.op === 'append_notes') return `${arrow} ${t('rules.fieldNotes')}: ${a.value}`
     if (a.op === 'ignore') return `${arrow} ${t('rules.ignoreAction')}`
+    if (a.op === 'add_to_group') return `${arrow} ${t('transactions.addToGroup')}`
     return a.op
   }).join('  ') || t('rules.noActions')
 }
@@ -103,6 +104,7 @@ const ACTION_FILTERS = [
   { value: 'set_payee', label: 'rules.setPayee' },
   { value: 'append_notes', label: 'rules.appendNotes' },
   { value: 'ignore', label: 'rules.ignoreAction' },
+  { value: 'add_to_group', label: 'transactions.addToGroup' },
   ...FORK_ACTION_FILTERS,
 ] as const
 
@@ -155,6 +157,11 @@ export default function RulesPage() {
   const { data: categoryGroupsList } = useQuery({
     queryKey: ['categoryGroups'],
     queryFn: categoryGroupsApi.list,
+  })
+
+  const { data: allCategoryGroupsList } = useQuery({
+    queryKey: ['categoryGroups', 'management'],
+    queryFn: categoryGroupsApi.listIncludingHidden,
   })
 
   const { data: accountsList } = useQuery({
@@ -346,6 +353,10 @@ export default function RulesPage() {
     () => allCategoriesList ?? categoriesList ?? [],
     [allCategoriesList, categoriesList],
   )
+  const displayCategoryGroups = useMemo(
+    () => allCategoryGroupsList ?? categoryGroupsList ?? [],
+    [allCategoryGroupsList, categoryGroupsList],
+  )
   const payees = useMemo(() => payeesList ?? [], [payeesList])
 
   const [sortBy, setSortBy] = useState<'priority' | 'name' | 'category'>('priority')
@@ -371,14 +382,14 @@ export default function RulesPage() {
       // from it, so a rule assigning a hidden category shows that name.
       // Searching over the visible-only list made that rule unfindable by the
       // very name on screen.
-      if (query && !ruleSearchText(rule, displayCategories).includes(query)) return false
+      if (query && !ruleSearchText(rule, displayCategories, displayCategoryGroups).includes(query)) return false
       if (filterCategory && !rule.actions.some(a => a.op === 'set_category' && a.value === filterCategory)) return false
       if (filterStatus === 'active' && !rule.is_active) return false
       if (filterStatus === 'inactive' && rule.is_active) return false
       if (filterAction && !rule.actions.some(a => a.op === filterAction)) return false
       return true
     })
-  }, [rulesList, displayCategories, search, filterCategory, filterStatus, filterAction])
+  }, [rulesList, displayCategories, displayCategoryGroups, search, filterCategory, filterStatus, filterAction])
 
   const sortedRules = useMemo(() => {
     const list = [...filteredRules]
@@ -691,7 +702,18 @@ export default function RulesPage() {
                       </span>
                     </div>
                     <p className="text-xs text-muted-foreground font-mono truncate">
-                      {conditionSummary(rule.conditions, rule.conditions_op, t, (c) => c.field === 'payee_id' ? (payees.find(p => p.id === c.value)?.name ?? String(c.value)) : undefined)}
+                      {conditionSummary(rule.conditions, rule.conditions_op, t, (c) => {
+                        if (c.field === 'payee_id') {
+                          return payees.find(p => p.id === c.value)?.name ?? String(c.value)
+                        }
+                        if (c.field === 'category_id') {
+                          return displayCategories.find(cat => cat.id === c.value)?.name ?? String(c.value)
+                        }
+                        if (c.field === 'category_group_id') {
+                          return displayCategoryGroups.find(g => g.id === c.value)?.name ?? String(c.value)
+                        }
+                        return undefined
+                      })}
                     </p>
                     <p className="text-xs text-emerald-600 font-medium mt-0.5">
                       {actionSummary(rule.actions, displayCategories, payees, t, forkActionSummary)}
@@ -810,6 +832,7 @@ export default function RulesPage() {
         categories={categories}
         categoryGroups={categoryGroupsList ?? []}
         currentCategories={allCategoriesList ?? []}
+        currentCategoryGroups={allCategoryGroupsList ?? []}
         accounts={accountsList ?? []}
         payees={payees}
         onSave={(data) => {

@@ -58,10 +58,13 @@ Frequency = Literal["weekly", "biweekly", "monthly", "quarterly", "semiannual", 
 _HALF_PERIOD_DAYS = {
     "weekly": 3,
     "biweekly": 7,
+    "fourweekly": 14,
     "monthly": 15,
     "quarterly": 45,
     "semiannual": 90,
     "yearly": 180,
+    "biennial": 365,
+    "triennial": 547,
 }
 
 # Sources that are not real money movements: never linked, never averaged.
